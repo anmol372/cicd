@@ -6,6 +6,11 @@ else
 fi
 SCRIPTS_DIR=$(dirname ${BASH_SOURCE[0]})
 source "$SCRIPTS_DIR/globals.sh" || exit 1
+export -n CI_QUAY_USERNAME CI_QUAY_TOKEN
+BUILD_LABEL=()
+if [[ "${CI_REHEARSAL:-}" == 1 ]]; then
+  BUILD_LABEL+=(--label=quay.expires-after=6h)
+fi
 
 # Only the publisher needs the read-only token for its run ownership check.
 image_guard_token=""
@@ -25,11 +30,15 @@ if [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
   : "${GHA_DATE_TAG:?GHA_DATE_TAG is required for a GitHub Actions build}"
   : "${TRAVIS_BUILD_NUMBER:?TRAVIS_BUILD_NUMBER is required for a GitHub Actions build}"
   : "${CI_ARTIFACT_DIR:?CI_ARTIFACT_DIR is required for a GitHub Actions build}"
-  [[ "${GITHUB_REPOSITORY:-}" == noironetworks/aci-containers &&
-     "${GHA_TRIGGER_TAG:-}" == "${RELEASE_TAG}" &&
-     "${GITHUB_REF:-}" == "refs/tags/${RELEASE_TAG}" ]] || {
-    echo "GitHub Actions build requires the release tag in noironetworks/aci-containers" >&2; exit 1;
-  }
+  if [[ "${CI_REHEARSAL:-}" == 1 ]]; then
+    [[ "${GITHUB_REPOSITORY}" == anmol372/aci-containers ]] || exit 1
+  else
+    [[ "${GITHUB_REPOSITORY:-}" == noironetworks/aci-containers &&
+       "${GHA_TRIGGER_TAG:-}" == "${RELEASE_TAG}" &&
+       "${GITHUB_REF:-}" == "refs/tags/${RELEASE_TAG}" ]] || {
+      echo "GitHub Actions build requires the release tag in noironetworks/aci-containers" >&2; exit 1;
+    }
+  fi
   [[ "${TRAVIS_TAG:-}" == "${RELEASE_TAG}" ]] || {
     echo "GitHub Actions must use release tag ${RELEASE_TAG} for image naming" >&2
     exit 1
@@ -85,25 +94,25 @@ fi
 
 make -C . all-static
 
-docker/travis/build-openvswitch-travis.sh "${IMAGE_BUILD_REGISTRY}" "${IMAGE_TAG}"
+docker/travis/build-openvswitch-travis.sh "${IMAGE_BUILD_REGISTRY}" "${IMAGE_TAG}" "${BUILD_LABEL[*]}"
 if [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
   docker image rm "${IMAGE_BUILD_REGISTRY}/openvswitch-base:${IMAGE_TAG}" >/dev/null || true
   docker builder prune --force >/dev/null
 fi
 docker images
-docker build -t "${IMAGE_BUILD_REGISTRY}/cnideploy:${IMAGE_TAG}" --file=docker/travis/Dockerfile-cnideploy .
+docker build "${BUILD_LABEL[@]}" -t "${IMAGE_BUILD_REGISTRY}/cnideploy:${IMAGE_TAG}" --file=docker/travis/Dockerfile-cnideploy .
 docker images
-docker build -t "${IMAGE_BUILD_REGISTRY}/aci-containers-controller:${IMAGE_TAG}" --file=docker/travis/Dockerfile-controller .
+docker build "${BUILD_LABEL[@]}" -t "${IMAGE_BUILD_REGISTRY}/aci-containers-controller:${IMAGE_TAG}" --file=docker/travis/Dockerfile-controller .
 docker images
-docker build --target without-ovscni -t "${IMAGE_BUILD_REGISTRY}/aci-containers-host:${IMAGE_TAG}" --file=docker/travis/Dockerfile-host .
+docker build "${BUILD_LABEL[@]}" --target without-ovscni -t "${IMAGE_BUILD_REGISTRY}/aci-containers-host:${IMAGE_TAG}" --file=docker/travis/Dockerfile-host .
 docker images
-docker build --target with-ovscni -t "${IMAGE_BUILD_REGISTRY}/aci-containers-host-ovscni:${IMAGE_TAG}" --file=docker/travis/Dockerfile-host .
+docker build "${BUILD_LABEL[@]}" --target with-ovscni -t "${IMAGE_BUILD_REGISTRY}/aci-containers-host-ovscni:${IMAGE_TAG}" --file=docker/travis/Dockerfile-host .
 docker images
-docker build -t "${IMAGE_BUILD_REGISTRY}/aci-containers-operator:${IMAGE_TAG}" --file=docker/travis/Dockerfile-operator .
+docker build "${BUILD_LABEL[@]}" -t "${IMAGE_BUILD_REGISTRY}/aci-containers-operator:${IMAGE_TAG}" --file=docker/travis/Dockerfile-operator .
 docker images
-docker build -t "${IMAGE_BUILD_REGISTRY}/aci-containers-webhook:${IMAGE_TAG}" --file=docker/travis/Dockerfile-webhook .
+docker build "${BUILD_LABEL[@]}" -t "${IMAGE_BUILD_REGISTRY}/aci-containers-webhook:${IMAGE_TAG}" --file=docker/travis/Dockerfile-webhook .
 docker images
-docker build -t "${IMAGE_BUILD_REGISTRY}/aci-containers-certmanager:${IMAGE_TAG}" --file=docker/travis/Dockerfile-certmanager .
+docker build "${BUILD_LABEL[@]}" -t "${IMAGE_BUILD_REGISTRY}/aci-containers-certmanager:${IMAGE_TAG}" --file=docker/travis/Dockerfile-certmanager .
 docker images
 
 # Fetching Base Image - Common base image for every ACI container so fetching once
@@ -132,7 +141,8 @@ for IMAGE in "${ALL_IMAGES[@]}"; do
     BASE_FOR_IMAGE="${OVS_BASE_IMAGE}"
   fi
 
-  GITHUB_TOKEN="${image_guard_token}" "$SCRIPTS_DIR/push-images.sh" "${IMAGE_BUILD_REGISTRY}" "${IMAGE}" "${IMAGE_BUILD_TAG}" "${OTHER_IMAGE_TAGS}" "${BASE_FOR_IMAGE}"
+  CI_QUAY_USERNAME="${CI_QUAY_USERNAME:-}" CI_QUAY_TOKEN="${CI_QUAY_TOKEN:-}" \
+    GITHUB_TOKEN="${image_guard_token}" "$SCRIPTS_DIR/push-images.sh" "${IMAGE_BUILD_REGISTRY}" "${IMAGE}" "${IMAGE_BUILD_TAG}" "${OTHER_IMAGE_TAGS}" "${BASE_FOR_IMAGE}"
   IMAGE_SHA=$(docker image inspect --format='{{.Id}}' "${IMAGE_BUILD_REGISTRY}/${IMAGE}:${IMAGE_BUILD_TAG}")
 
   if [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then

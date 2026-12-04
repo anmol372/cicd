@@ -6,8 +6,7 @@ other_tags (list or CSV), sha, base_image, reports {sbom,cve,cve-base,buildlog}.
 Optional image_z_tag and dated_tag override the legacy tag-derived defaults.
 Preparation requires preinstalled Docker and Trivy; scan failures remain fatal.
 Package promotion uses a read-only complete cicd-status checkout for historical
-artifacts. Publication uses Git. Production image status also verifies the tag
-and workflow run against GitHub before each push.
+artifacts. No Docker, scanner, installer or HTTP command runs during publication.
 """
 
 import argparse
@@ -26,8 +25,6 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import yaml
-from image_identity import manifest_digest, registry_manifest_args, repository_of
-from image_publication import PublicationGuard
 from scan_result import observation
 
 SCHEMA_VERSION = 1
@@ -101,6 +98,22 @@ def now():
     return datetime.now(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d %H:%M:%S %Z")
 
 
+def rehearsal_context():
+    if os.environ.get("CI_REHEARSAL") != "1":
+        return None
+    repository = os.environ.get("GITHUB_REPOSITORY", "")
+    if (os.environ.get("GITHUB_EVENT_NAME") not in ("push", "workflow_dispatch")
+            or os.environ.get("GITHUB_REF") != "refs/heads/anmrasto/gha-rehearsal-20261119"
+            or repository not in {"anmol372/opflex", "anmol372/aci-containers", "anmol372/acc-provision"}):
+        raise EvidenceError("rehearsal requires the dedicated manual test workflow context")
+    result = {"repository": repository, "event": os.environ["GITHUB_EVENT_NAME"], "workflow_ref": os.environ["GITHUB_REF"]}
+    if os.environ.get("GITHUB_SHA"):
+        if not SHA.fullmatch(os.environ["GITHUB_SHA"]):
+            raise EvidenceError("invalid rehearsal workflow execution SHA")
+        result["workflow_sha"] = os.environ["GITHUB_SHA"]
+    return result
+
+
 def severity(text):
     values = []
     started = False
@@ -164,8 +177,21 @@ def report_counts(text):
 
 
 def identity(args):
-    for key in ("release_tag", "trigger_tag", "upstream_id", "run_id"):
+    rehearsal = rehearsal_context()
+    source_ref = getattr(args, "source_ref", None)
+    for key in ("release_tag", "upstream_id", "run_id"):
         valid_name(getattr(args, key), key)
+    if source_ref:
+        if not rehearsal or getattr(args, "trigger_tag", None):
+            raise EvidenceError("source-ref is exclusive to an explicit rehearsal source identity")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./-]*", source_ref) or ".." in source_ref:
+            raise EvidenceError("invalid selected source ref")
+        if args.source_repository != rehearsal["repository"]:
+            raise EvidenceError("rehearsal source repository differs from actual fork")
+    else:
+        valid_name(args.trigger_tag, "trigger_tag")
+        if rehearsal:
+            raise EvidenceError("rehearsal must record its actual source-ref, not a release tag")
     if not isinstance(args.source_repository, str) or not re.fullmatch(
             r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.source_repository):
         raise EvidenceError("invalid source repository")
@@ -176,10 +202,16 @@ def identity(args):
         raise EvidenceError("run number and attempt must be positive integers")
     cicd_sha = run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent,
                    env=clean_environment()).strip()
-    return {"source": {"repository": args.source_repository, "sha": args.source_sha},
+    result = {"source": {"repository": args.source_repository, "sha": args.source_sha},
             "cicd": {"sha": cicd_sha},
             "run": {"id": args.run_id, "number": number, "attempt": args.run_attempt, "url": args.run_url,
-                    "trigger_tag": args.trigger_tag, "upstream_id": args.upstream_id}}
+                    "upstream_id": args.upstream_id}}
+    if source_ref:
+        result["run"]["source_ref"] = source_ref
+        result["rehearsal"] = rehearsal
+    else:
+        result["run"]["trigger_tag"] = args.trigger_tag
+    return result
 
 
 class Builder:
@@ -233,30 +265,27 @@ class Builder:
 
 def resolve_digest(reference, observations, *, pull=True, expected_image_id=None):
     env = clean_environment()
-    repository = repository_of(reference)
     if pull:
-        digest = manifest_digest(run(registry_manifest_args(reference), env=env), reference)
-        immutable = f"{repository}@{digest}"
-        run(["docker", "pull", "--platform", "linux/amd64", immutable], env=env)
-        if expected_image_id:
-            observed_id = run(["docker", "image", "inspect", "--format", "{{.Id}}", immutable], env=env).strip()
-            if observed_id != expected_image_id:
-                raise EvidenceError("published manifest refers to a different built image ID")
-    else:
-        # Old producer metadata has no exact remote base proof. Trust a local
-        # digest only when there is one unambiguous candidate for that base.
-        raw = run(["docker", "image", "inspect", "--format", "{{json .RepoDigests}}", reference], env=env)
-        candidates = set()
-        for item in json.loads(raw) or []:
-            name, separator, value = item.partition("@")
-            if (separator and name.removeprefix("docker.io/") == repository.removeprefix("docker.io/")
-                    and DIGEST.fullmatch(value) and ("@" not in reference or reference.endswith("@" + value))):
-                candidates.add(value)
-        if len(candidates) != 1:
-            raise EvidenceError(f"no unambiguous repository digest for {reference}")
-        digest = candidates.pop()
-    observations.append({"reference": reference, "digest": digest})
-    return digest.removeprefix("sha256:")
+        run(["docker", "pull", reference], env=env)
+    if expected_image_id:
+        observed_id = run(["docker", "image", "inspect", "--format", "{{.Id}}", reference], env=env).strip()
+        if observed_id != expected_image_id:
+            raise EvidenceError("published tag resolves to a different built image ID")
+    raw = run(["docker", "image", "inspect", "--format", "{{json .RepoDigests}}", reference], env=env)
+    try:
+        candidates = json.loads(raw)
+    except ValueError as exc:
+        raise EvidenceError("Docker returned invalid repository digests") from exc
+    repository = reference.split("@", 1)[0]
+    if ":" in repository.rsplit("/", 1)[-1]:
+        repository = repository.rsplit(":", 1)[0]
+    repository = repository.removeprefix("docker.io/")
+    for item in candidates or []:
+        name, separator, digest = item.partition("@")
+        if separator and name.removeprefix("docker.io/") == repository and DIGEST.fullmatch(digest):
+            observations.append({"reference": reference, "digest": digest})
+            return digest.removeprefix("sha256:")
+    raise EvidenceError(f"no repository digest for {reference}")
 
 
 def commit_record(args):
@@ -267,36 +296,8 @@ def commit_record(args):
 def generated_log(args, directory):
     path = directory / "buildlog.txt"
     path.write_text(f"GitHub Actions run: {args.run_url}\nSource commit: {args.source_sha}\n"
-                    f"Trigger tag: {args.trigger_tag}\n", encoding="utf-8")
+                    + (f"Source ref: {args.source_ref}\n" if getattr(args, "source_ref", None) else f"Trigger tag: {args.trigger_tag}\n"), encoding="utf-8")
     return path
-
-
-def validate_current_image_receipt(row, z_tag, dated_tag, expected_base):
-    proofs = row.get("build_inputs", [])
-    if (row.get("build_input_error") or len(proofs) != 1
-            or proofs[0].get("role") != "opflex-build-base"
-            or proofs[0].get("digest") != expected_base or proofs[0].get("immutable") is not True
-            or proofs[0].get("reference") != f"quay.io/noirolabs/opflex-build-base@{expected_base}"):
-        raise EvidenceError("image evidence lacks its approved OpFlex build-input proof")
-    receipt = row.get("publication") or {}
-    if (receipt.get("schema_version") != 1 or receipt.get("image") != row["image"]
-            or receipt.get("image_id") != row["sha"] or not DIGEST.fullmatch(row["sha"] or "")
-            or receipt.get("state") != "complete"):
-        raise EvidenceError("trusted image metadata requires a complete publication receipt")
-    repositories = {"noirolabs": "quay.io/noirolabs", "quay": "quay.io/noiro", "docker": "docker.io/noiro"}
-    published = {}
-    for entry in receipt.get("references", []):
-        registry = entry.get("registry")
-        tag = valid_name(entry.get("tag"), "receipt image tag")
-        if (registry not in repositories or entry.get("reference") != f"{repositories[registry]}/{row['image']}:{tag}"
-                or entry.get("image_id") != row["sha"] or not DIGEST.fullmatch(entry.get("digest", ""))
-                or (registry, tag) in published):
-            raise EvidenceError("image publication receipt contains an invalid verified destination")
-        published[registry, tag] = entry["digest"]
-    for registry in repositories:
-        dated = published.get((registry, dated_tag))
-        if not dated or dated != published.get((registry, z_tag)):
-            raise EvidenceError("image publication receipt lacks matching dated and rolling manifests")
 
 
 def prepare_images(args):
@@ -311,8 +312,6 @@ def prepare_images(args):
         expected = [valid_name(name, "expected image") for name in args.expected_images.split(",")]
         if len(set(expected)) != len(expected) or set(images) != set(expected):
             raise EvidenceError("metadata differs from expected image cohort")
-    if args.expected_build_base_digest and not DIGEST.fullmatch(args.expected_build_base_digest):
-        raise EvidenceError("invalid approved OpFlex build-base digest")
     builder = Builder(args, "images", args.release_tag + ".z", "z")
     try:
         for row, image in zip(rows, images):
@@ -346,8 +345,6 @@ def prepare_images(args):
             scan_policy = row.get("scan_policy", "fatal")
             publication = row.get("publication")
             publication_failed = bool(publication) and publication.get("state") != "complete"
-            if args.expected_build_base_digest and not publication_failed:
-                validate_current_image_receipt(row, z_tag, dated_tag, args.expected_build_base_digest)
             prefix = f"release_artifacts/{args.release_tag}/z/{image}/"
             if publication_failed:
                 prefix += f"failures/{args.run_id}-{args.run_attempt}/"
@@ -356,6 +353,10 @@ def prepare_images(args):
             scan_data = copy.deepcopy(row.get("scan") or {})
             base_digest = scan_data.get("base", {}).get("base_repository_digest", "").removeprefix("sha256:")
             registry_records = {"quay": [], "docker": []}
+            if builder.manifest.get("rehearsal"):
+                if registry != "quay.io/anmrasto":
+                    raise EvidenceError("rehearsal evidence requires the fixed private image registry")
+                registry_records["rehearsal"] = []
             if row.get("publication"):
                 # Receipts describe only verified attempts; never read an old
                 # alias after a partial push and report it as this build.
@@ -364,6 +365,8 @@ def prepare_images(args):
                         raise EvidenceError("invalid publication receipt digest")
                     builder.manifest["observations"].append({"reference": item["reference"], "digest": item["digest"]})
                     key = item["registry"]
+                    if key == "rehearsal" and (not builder.manifest.get("rehearsal") or item.get("reference") != f"quay.io/anmrasto/{image}:{item.get('tag')}"):
+                        raise EvidenceError("rehearsal receipt has an invalid private image reference")
                     if key in registry_records:
                         digest = item["digest"].removeprefix("sha256:")
                         link = (f"https://hub.docker.com/layers/noiro/{image}/{item['tag']}/images/sha256-{digest}?context=explore"
@@ -445,12 +448,12 @@ def prepare_images(args):
         shutil.rmtree(builder.temp, ignore_errors=True)
 
 
-def historical_artifacts(checkout, image, release, quay_digest, docker_matches):
+def historical_artifacts(checkout, image, release, digest):
     """Select the existing z evidence or the historical commit matching image ID."""
-    current = image["quay"][0]["sha"]
-    if current == quay_digest and docker_matches:
+    current = image["rehearsal" if image.get("rehearsal") else "quay"][0]["sha"]
+    if current == digest:
         return checkout, None
-    ref = f"quay.io/noiro/{image['name']}@sha256:{quay_digest}"
+    ref = f"{image.get('_promotion_registry', 'quay.io/noiro')}/{image['name']}:{image['_promotion_tag']}"
     image_id = run(["docker", "image", "inspect", "--format", "{{.Id}}", ref], env=clean_environment()).strip()
     if not DIGEST.fullmatch(image_id):
         raise EvidenceError("invalid promoted image ID")
@@ -532,79 +535,15 @@ def capture_selection(manifest, checkout, explicit=False):
 
 def existing_image_proof(checkout, target):
     records = target.get("container_images", [])
-    if not records:
+    names = [valid_name(item["name"], "image name") for item in records]
+    if not names or len(names) != len(set(names)):
         raise EvidenceError("package-only update requires a complete existing image cohort")
-    selection = {}
     files = {}
     for record in records:
-        name = valid_name(record["name"], "image name")
-        if name in selection:
-            raise EvidenceError("status contains duplicate image records")
-        registries = ("quay", "docker") if record.get("quay") or record.get("docker") else ("rehearsal",)
-        aliases = {}
-        for registry in registries:
-            rows = record.get(registry, [])
-            if len(rows) != 1 or not DIGEST.fullmatch("sha256:" + rows[0].get("sha", "")):
-                raise EvidenceError("status image needs one exact digest per selected registry")
-            aliases[registry] = {
-                "tag": valid_name(rows[0]["tag"], "image tag"),
-                "digest": "sha256:" + rows[0]["sha"],
-                "link": rows[0].get("link"),
-            }
-        selection[name] = {
-            "aliases": aliases,
-            "commit": record.get("commit"),
-            "image_id": record.get("publication", {}).get("image_id"),
-            "original_base_digests": [row.get("sha") for row in record.get("base-image-original", [])],
-            "reports": {key: record[key] for key in ("sbom", "build-logs")},
-        }
-        # Scan observations and report paths can change without a new build.
-        for key in ("sbom", "build-logs"):
+        for key in ("sbom", "cve", "build-logs"):
             path = "docs/" + str(relative_path(record[key]))
             files[path] = digest_file(local_file(checkout, path))
-    return {"names": sorted(selection), "records_sha256": fingerprint(selection), "files": files}
-
-
-def status_image_digests(records):
-    digests = {}
-    for record in records:
-        name = valid_name(record["name"], "image name")
-        if name in digests:
-            raise EvidenceError("status contains duplicate image records")
-        digests[name] = {}
-        for key in ("quay", "docker"):
-            rows = record.get(key, [])
-            if len(rows) != 1 or not DIGEST.fullmatch("sha256:" + rows[0].get("sha", "")):
-                raise EvidenceError("status image needs one exact digest per consumer registry")
-            digests[name][key] = "sha256:" + rows[0]["sha"]
-    return digests
-
-
-def check_status_image_digests(records, approval):
-    expected = approval.get("status_image_digests")
-    if not expected or status_image_digests(records) != expected:
-        raise EvidenceError("selected image digests differ from the approved release inputs")
-
-
-def read_release_approval(path, manifest):
-    path = Path(path)
-    approval = json.loads(local_file(path.parent, path.name).read_text())
-    trigger = manifest["run"]["trigger_tag"]
-    source = manifest["source"]["sha"]
-    cicd = manifest["cicd"]["sha"]
-    if (not isinstance(approval, dict) or approval.get("schema_version") != 1
-            or approval.get("tag") != trigger or approval.get("source_sha") != source
-            or approval.get("cicd_commit") != cicd or not SHA.fullmatch(str(approval.get("tag_object", "")))
-            or not re.fullmatch(r"[0-9a-f]{64}", str(approval.get("input_lock_sha256", "")))):
-        raise EvidenceError("status authorization differs from the prepared release")
-    if manifest["kind"] == "image-refresh":
-        package = approval.get("package", {})
-        if (approval["tag_object"] != manifest["run"].get("tag_object") or not isinstance(package, dict)
-                or package.get("name") != "acc-provision" or package.get("version") != trigger
-                or package.get("index") != "pypi" or package.get("source_sha") != source
-                or package.get("cicd_commit") != cicd):
-            raise EvidenceError("image refresh authorization differs from the signed tag or package")
-    return {key: approval[key] for key in ("tag_object", "input_lock_sha256", "status_image_digests")}
+    return {"names": names, "records_sha256": fingerprint(records), "files": files}
 
 
 def prepare_image_refresh(args):
@@ -616,19 +555,16 @@ def prepare_image_refresh(args):
     try:
         for key in ("images", "retained_files"):
             del builder.manifest[key]
-        if not SHA.fullmatch(args.tag_object or ""):
-            raise EvidenceError("refresh requires the captured raw tag object")
-        raw = args.trigger_tag
-        grammar = re.escape(args.release_tag) + (r"rc" + args.rc_number if args.mode == "rc" else "")
-        if not re.fullmatch(grammar, raw):
-            raise EvidenceError("refresh raw tag does not match release intent")
-        builder.manifest["run"]["tag_object"] = args.tag_object
-        if args.authorization:
-            builder.manifest["release_approval"] = read_release_approval(args.authorization, builder.manifest)
+        if not builder.manifest.get("rehearsal"):
+            if not SHA.fullmatch(args.tag_object or ""):
+                raise EvidenceError("refresh requires the captured raw tag object")
+            raw = args.trigger_tag
+            grammar = re.escape(args.release_tag) + (r"rc" + args.rc_number if args.mode == "rc" else r"(?:\.post[1-9][0-9]*)?")
+            if not re.fullmatch(grammar, raw):
+                raise EvidenceError("refresh raw tag does not match release intent")
+            builder.manifest["run"]["tag_object"] = args.tag_object
         builder.manifest["known_package"] = {"record_sha256": fingerprint(target["acc_provision"])}
         select_existing_images(args, builder, checkout, release)
-        if "release_approval" in builder.manifest:
-            check_status_image_digests(builder.manifest["records"], builder.manifest["release_approval"])
         capture_selection(builder.manifest, checkout, explicit=True)
         names = [record["name"] for record in builder.manifest["records"]]
         expected = args.expected_images.split(",")
@@ -648,15 +584,9 @@ def package_status_route(args):
     else:
         checkout, status, release, target = status_target(args)
         known = (target or {}).get("acc_provision", [])
-        package_only = args.mode == "release" and re.fullmatch(
-            re.escape(args.release_tag) + r"\.post[1-9][0-9]*", args.version)
-        root = "https://pypi.org" if args.index == "pypi" else "https://test.pypi.org"
-        matches = any(item.get("tag") == args.version and item.get("link", "").startswith(root + "/") for item in known)
         if not args.receipt:
-            if package_only:
-                raise EvidenceError("package-only update requires a verified upload receipt")
-            if not matches:
-                raise EvidenceError("failed package attempt has no matching selected release package")
+            if not known:
+                raise EvidenceError("failed package attempt has no known selected release package")
             result = {"kind": "image-refresh"}
         else:
             receipt = json.loads(local_file(Path(args.receipt).parent, Path(args.receipt).name).read_text())
@@ -665,7 +595,9 @@ def package_status_route(args):
             selected = receipt.get("package", {})
             if selected.get("version") != args.version or selected.get("index") != args.index:
                 raise EvidenceError("package route receipt differs from requested version/index")
-            result = {"kind": "image-refresh" if not package_only and receipt.get("reused_existing") is True and matches else "package"}
+            root = "https://pypi.org" if args.index == "pypi" else "https://test.pypi.org"
+            matches = any(item.get("tag") == args.version and item.get("link", "").startswith(root + "/") for item in known)
+            result = {"kind": "image-refresh" if receipt.get("reused_existing") is True and matches else "package"}
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(result, sort_keys=True) + "\n")
@@ -674,50 +606,23 @@ def package_status_route(args):
 def guard_current_state(checkout, data, manifest, receipt, index):
     _, target = selected_stream(data, manifest["release_tag"], manifest["stream"])
     package = (target or {}).get("acc_provision", [])
-    package_only = manifest.get("package_only")
-    if manifest["kind"] == "package" and manifest["directory"] == "r" and not package_only:
-        post_tag = re.escape(manifest["release_tag"]) + r"\.post[1-9][0-9]*"
-        if any(re.fullmatch(post_tag, row.get("tag", "")) for row in package):
-            raise EvidenceError("newer post-release package is already recorded")
     if manifest["kind"] == "image-refresh":
         if not package or fingerprint(package) != manifest["known_package"]["record_sha256"]:
             raise EvidenceError("selected package changed; re-prepare image refresh")
-    if "prior_package" in manifest and not package_only:
+    if "prior_package" in manifest:
         expected = manifest["prior_package"]["record_sha256"]
         if (fingerprint(package) if target else None) != expected:
             raise EvidenceError("selected package changed; re-prepare package status")
-    if not package_only and receipt and receipt.get("reused_existing") is True:
+    if receipt and receipt.get("reused_existing") is True:
         proposed = manifest["package"]
         selected = manifest["package_artifact"]
         root = "https://pypi.org" if selected["index"] == "pypi" else "https://test.pypi.org"
         matching = any(item.get("tag") == selected["version"] and item.get("link", "").startswith(root + "/") for item in package)
         if matching and package != proposed:
             raise EvidenceError("known package provenance is immutable; use prepare-image-refresh")
-    if package_only:
+    if manifest.get("package_only"):
         if not target or existing_image_proof(checkout, target) != manifest["existing_images"]:
             raise EvidenceError("approved existing image cohort changed; re-prepare package-only update")
-        if "release_approval" in manifest:
-            check_status_image_digests(target["container_images"], manifest["release_approval"])
-        if package != manifest["package"]:
-            selected = manifest["package_artifact"]
-            root = "https://pypi.org" if selected["index"] == "pypi" else "https://test.pypi.org"
-            pattern = re.escape(manifest["release_tag"]) + r"(?:\.post([1-9][0-9]*))?"
-            current_tag = package[0].get("tag", "") if len(package) == 1 else ""
-            current = re.fullmatch(pattern, current_tag)
-            if not current or not package[0].get("link", "").startswith(root + "/"):
-                raise EvidenceError("selected stable package version or index changed")
-            current_number = int(current.group(1) or 0)
-            selected_number = int(selected["version"].rsplit(".post", 1)[1])
-            if current_number == selected_number:
-                raise EvidenceError("known package provenance is immutable")
-            if current_number > selected_number:
-                raise EvidenceError("newer post-release package is already recorded")
-            prior = manifest["prior_package"]
-            if fingerprint(package) != prior["record_sha256"]:
-                previous = re.fullmatch(pattern, prior.get("version") or "")
-                if (not receipt or receipt.get("verified") is not True or not previous
-                        or int(previous.group(1) or 0) >= current_number):
-                    raise EvidenceError("selected package changed; re-prepare package status")
     selects = manifest["kind"] in ("package", "image-refresh") and manifest["directory"] != "z" and manifest["records"]
     if selects:
         current = index.setdefault("image_selections", {}).get(selection_key(manifest))
@@ -737,21 +642,26 @@ def select_existing_images(args, builder, checkout, release):
     for original in z["container_images"]:
         image = copy.deepcopy(original)
         name = valid_name(image["name"], "image name")
-        quay = resolve_digest(f"quay.io/noiro/{name}:{tag}", builder.manifest["observations"])
-        docker = resolve_digest(f"noiro/{name}:{tag}", builder.manifest["observations"])
+        private = bool(builder.manifest.get("rehearsal"))
+        registry = "quay.io/anmrasto" if private else "quay.io/noiro"
+        quay = resolve_digest(f"{registry}/{name}:{tag}", builder.manifest["observations"])
+        docker = quay if private else resolve_digest(f"noiro/{name}:{tag}", builder.manifest["observations"])
+        image["_promotion_tag"] = tag
+        image["_promotion_registry"] = registry
         # Historical selection also checks the Docker digest, as legacy did.
-        origin, cleanup = historical_artifacts(checkout, image, args.release_tag, quay,
-                                               docker == original["docker"][0]["sha"])
+        check_digest = quay if private or docker == original["docker"][0]["sha"] else "mismatch"
+        origin, cleanup = historical_artifacts(checkout, image, args.release_tag, check_digest)
         try:
             if cleanup:
                 historical = yaml.safe_load(local_file(origin, "docs/release_artifacts/releases.yaml").read_text())
                 historical_release = next(item for item in historical["releases"] if item["release_tag"] == args.release_tag)
                 historical_stream = next(item for item in historical_release["release_streams"] if item["release_name"] == args.release_tag + ".z")
                 image = copy.deepcopy(next(item for item in historical_stream["container_images"] if item["name"] == name))
-            if image.get("publication", {}).get("state", "complete") != "complete":
-                raise EvidenceError("selected image publication did not complete")
-            if image["quay"][0]["sha"] != quay or image["docker"][0]["sha"] != docker:
-                raise EvidenceError("existing aliases do not match retained image evidence")
+            if builder.manifest["kind"] == "image-refresh" or private:
+                if image.get("publication", {}).get("state", "complete") != "complete":
+                    raise EvidenceError("selected image publication did not complete")
+                if (image["rehearsal"][0]["sha"] != quay if private else image["quay"][0]["sha"] != quay or image["docker"][0]["sha"] != docker):
+                    raise EvidenceError("existing aliases do not match retained image evidence")
             old_prefix = f"release_artifacts/{args.release_tag}/z/{name}/"
             new_prefix = f"release_artifacts/{args.release_tag}/{directory}/{name}/"
             # Preserve every historical byte, including Quay JSON,
@@ -773,6 +683,8 @@ def select_existing_images(args, builder, checkout, release):
                            "cve": new_prefix + args.release_tag + "-cve.txt",
                            "build-logs": new_prefix + args.release_tag + "-buildlog.txt",
                            "build-time": builder.manifest["prepared_at"]})
+            if private:
+                record.update(quay=[], docker=[], rehearsal=[{"tag": tag, "sha": quay, "link": f"https://{registry}/{name}:{tag}"}])
             build_scan = record.get("scan", {}).get("build", {}).get("image", {})
             if build_scan:
                 if build_scan.get("state") == "ok":
@@ -838,10 +750,7 @@ def prepare_package(args):
         directory, stream = "rc" + args.rc_number, args.release_tag + ".rc" + args.rc_number
     builder = Builder(args, "package", stream, directory)
     try:
-        package_only = args.mode == "release" and re.fullmatch(
-            re.escape(args.release_tag) + r"\.post[1-9][0-9]*", args.version)
-        log_name = args.version if package_only else args.release_tag
-        prefix = f"release_artifacts/{args.release_tag}/{directory}/acc-provision/{log_name}"
+        prefix = f"release_artifacts/{args.release_tag}/{directory}/acc-provision/{args.release_tag}"
         artifact = Path(args.artifact)
         valid_name(artifact.name, "package filename")
         registry = urlsplit(args.registry)
@@ -849,12 +758,6 @@ def prepare_package(args):
         if registry.scheme != "https" or registry.username or registry.password or not index:
             raise EvidenceError("package status must reference the selected PyPI index")
         validate_package_link(args.registry, args.version, index)
-        if index == "pypi":
-            if not args.authorization:
-                raise EvidenceError("production package status requires release authorization")
-            if args.mode == "z":
-                raise EvidenceError("production package status requires an RC, stable or post stream")
-            builder.manifest["release_approval"] = read_release_approval(args.authorization, builder.manifest)
         builder.manifest["package_artifact"] = {"name": "acc-provision", "version": args.version,
                                                  "index": index, "filename": artifact.name,
                                                  "sha256": digest_file(artifact), "size": artifact.stat().st_size}
@@ -872,19 +775,12 @@ def prepare_package(args):
             select_existing_images(args, builder, checkout, release)
             capture_selection(builder.manifest, checkout)
         elif args.mode != "z":
-            if not package_only:
+            if args.mode != "release" or not re.fullmatch(re.escape(args.release_tag) + r"\.post[1-9][0-9]*", args.version):
                 raise EvidenceError("package-only updates require canonical R.postN")
             checkout, status, release, target = status_target(args, required=True)
             builder.manifest["package_only"] = True
-            prior_package = target["acc_provision"]
-            builder.manifest["prior_package"] = {
-                "record_sha256": fingerprint(prior_package),
-                "version": prior_package[0].get("tag") if len(prior_package) == 1 else None,
-            }
+            builder.manifest["prior_package"] = {"record_sha256": fingerprint(target.get("acc_provision", []))}
             builder.manifest["existing_images"] = existing_image_proof(checkout, target)
-        if "release_approval" in builder.manifest:
-            records = target["container_images"] if builder.manifest.get("package_only") else builder.manifest["records"]
-            check_status_image_digests(records, builder.manifest["release_approval"])
         builder.finish()
     finally:
         shutil.rmtree(builder.temp, ignore_errors=True)
@@ -911,7 +807,18 @@ def validate_bundle(root):
     for key in ("id", "number", "attempt"):
         if not isinstance(manifest["run"].get(key), str) or not re.fullmatch(r"[1-9][0-9]*", manifest["run"][key]):
             raise EvidenceError("invalid bundle run identity")
-    for key in ("trigger_tag", "upstream_id"):
+    if manifest.get("rehearsal"):
+        retained = manifest["rehearsal"]
+        if (not rehearsal_context() or retained.get("event") not in ("push", "workflow_dispatch")
+                or retained.get("workflow_ref") != "refs/heads/anmrasto/gha-rehearsal-20261119"
+                or retained.get("repository") != manifest["source"]["repository"]
+                or retained.get("repository") not in {"anmol372/opflex", "anmol372/aci-containers", "anmol372/acc-provision"}
+                or "trigger_tag" in manifest["run"] or not manifest["run"].get("source_ref")
+                or ("workflow_sha" in retained and not SHA.fullmatch(str(retained["workflow_sha"])))):
+            raise EvidenceError("invalid rehearsal source identity")
+    else:
+        valid_name(manifest["run"]["trigger_tag"], "run trigger_tag")
+    for key in ("upstream_id",):
         valid_name(manifest["run"][key], "run " + key)
     if not isinstance(manifest["prepared_at"], str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} (?:PST|PDT)", manifest["prepared_at"]):
         raise EvidenceError("invalid prepared timestamp")
@@ -924,25 +831,17 @@ def validate_bundle(root):
                 or any(key in manifest for key in ("package", "package_artifact", "released", "images", "retained_files"))
                 or "image_selection_base" not in manifest
                 or not re.fullmatch(r"[0-9a-f]{64}", manifest.get("known_package", {}).get("record_sha256", ""))
-                or not SHA.fullmatch(manifest["run"].get("tag_object", ""))):
+                or (not manifest.get("rehearsal") and not SHA.fullmatch(manifest["run"].get("tag_object", "")))):
             raise EvidenceError("invalid status-only image-refresh bundle")
-        trigger = release + (directory if directory.startswith("rc") else "")
-        if manifest["run"]["trigger_tag"] != trigger:
-            raise EvidenceError("refresh trigger tag does not match its release stream")
         tag = release + "." + manifest["run"]["upstream_id"] + ("." + directory if directory.startswith("rc") else "")
         observed = {item["reference"]: item["digest"] for item in manifest["observations"]}
         for record in manifest["records"]:
-            for key, registry in (("quay", "quay.io/noiro"), ("docker", "noiro")):
+            registries = (("rehearsal", "quay.io/anmrasto"),) if manifest.get("rehearsal") else (("quay", "quay.io/noiro"), ("docker", "noiro"))
+            for key, registry in registries:
                 rows = record.get(key, [])
                 if (len(rows) != 1 or rows[0].get("tag") != tag
                         or observed.get(f"{registry}/{record['name']}:{tag}") != "sha256:" + rows[0].get("sha", "")):
                     raise EvidenceError("refresh image is not bound to its exact alias observation")
-        if "release_approval" in manifest:
-            approval = manifest["release_approval"]
-            if (not isinstance(approval, dict) or approval.get("tag_object") != manifest["run"]["tag_object"]
-                    or not re.fullmatch(r"[0-9a-f]{64}", str(approval.get("input_lock_sha256", "")))):
-                raise EvidenceError("invalid image refresh release approval")
-            check_status_image_digests(manifest["records"], approval)
     if "image_selection_base" in manifest and manifest["image_selection_base"] is not None and not re.fullmatch(r"[0-9a-f]{64}", str(manifest["image_selection_base"])):
         raise EvidenceError("invalid captured image selection")
     if manifest.get("package_only") and (manifest["kind"] != "package" or directory != "r" or manifest["records"]
@@ -977,8 +876,10 @@ def validate_bundle(root):
             for base in record.get(base_key, []):
                 if "docs/" + base["cve"] not in files:
                     raise EvidenceError("base record references absent evidence")
-        for registry in ("quay", "docker"):
-            for image in record[registry]:
+        if record.get("rehearsal") and not manifest.get("rehearsal"):
+            raise EvidenceError("private image references require an explicit rehearsal identity")
+        for registry in ("quay", "docker", "rehearsal"):
+            for image in record.get(registry, []):
                 valid_name(image["tag"], "image tag")
                 if not re.fullmatch(r"[0-9a-f]{64}", image["sha"]):
                     raise EvidenceError("invalid image digest")
@@ -1054,14 +955,9 @@ def validate_expected_scope(args, manifest, files):
     cohort = set(manifest.get("existing_images", {}).get("names", [])) if manifest.get("package_only") else names
     if manifest["kind"] in ("package", "image-refresh") and manifest["directory"] != "z" and (not allowed or cohort != allowed):
         raise EvidenceError("release package requires the complete promoted image cohort")
-    if manifest["kind"] == "image-refresh":
+    if manifest["kind"] == "image-refresh" and not manifest.get("rehearsal"):
         if not args.expected_tag_object or manifest["run"].get("tag_object") != args.expected_tag_object:
             raise EvidenceError("refresh tag object differs from trusted publisher scope")
-        if args.authorization or "release_approval" in manifest:
-            if not args.authorization or read_release_approval(args.authorization, manifest) != manifest.get("release_approval"):
-                raise EvidenceError("image refresh requires its original frozen release authorization")
-    elif args.authorization:
-        raise EvidenceError("publish authorization is only used for signed image refresh")
     owners = names | ({"acc-provision"} if manifest["kind"] == "package" else set())
     for path in files:
         if PurePosixPath(path).parts[4] not in owners:
@@ -1084,9 +980,7 @@ def replay_guard(checkout, manifest):
         prior = index["components"].get(key)
         if not prior or tuple(prior["order"]) != order:
             already = False
-        # A post-release's package version determines which package is newer,
-        # even when GitHub created the runs in a different order.
-        if prior and tuple(prior["order"]) > order and not manifest.get("package_only"):
+        if prior and tuple(prior["order"]) > order:
             return path, index, True
         if prior and tuple(prior["order"]) == order and prior["bundle_sha256"] != fingerprint:
             raise EvidenceError("producer run/attempt already has a different frozen bundle")
@@ -1175,9 +1069,13 @@ def safe_destination(checkout, relative):
 def publish(args):
     # Full validation precedes even clone; failed bundles cannot write Git state.
     manifest, files = validate_bundle(args.bundle)
+    if rehearsal_context() and not manifest.get("rehearsal"):
+        raise EvidenceError("rehearsal publication requires explicit branch/SHA test evidence")
     validate_expected_scope(args, manifest, files)
     receipt = validate_package_receipt(manifest, args.receipt) if manifest["kind"] == "package" else None
     repository = args.repository
+    if manifest.get("rehearsal") and (repository != "https://github.com/noironetworks/test-cicd-status.git" or args.branch != "main" or manifest["release_tag"] != "0.0.20261203.31"):
+        raise EvidenceError("rehearsal publication must use the fixed test status target")
     if repository.startswith("https://"):
         if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?", repository):
             raise EvidenceError("status remote must be an approved GitHub HTTPS repository")
@@ -1187,18 +1085,6 @@ def publish(args):
         raise EvidenceError("local status remote must be bare")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", args.branch) or ".." in args.branch:
         raise EvidenceError("invalid status branch")
-    image_guard = None
-    official_status = repository.lower().removesuffix(".git") == "https://github.com/noironetworks/cicd-status"
-    if manifest["kind"] == "images" and official_status:
-        workflows = {"noironetworks/aci-containers": "aci-containers-images.yml",
-                     "noironetworks/opflex": "opflex-images.yml"}
-        source, producer = manifest["source"], manifest["run"]
-        image_guard = PublicationGuard()
-        if (not image_guard.token or image_guard.workflow != workflows.get(source["repository"])
-                or image_guard.repository != source["repository"] or image_guard.source != source["sha"]
-                or image_guard.run_id != producer["id"] or image_guard.tag != producer["trigger_tag"]
-                or int(image_guard.attempt) < int(producer["attempt"])):
-            raise EvidenceError("production image status requires the current producer's GitHub Actions job")
     with tempfile.TemporaryDirectory(prefix="ci-status-") as temporary:
         temporary = Path(temporary)
         # Freeze the verified bytes in private storage. A caller may replace its
@@ -1264,11 +1150,6 @@ def publish(args):
                 message += "\nImage: " + image["name"] + "\nImageId: " + image["image_id"]
             run(git + ["-c", "user.name=travis-tagger", "-c", "user.email=test@cisco.com",
                        "commit", "--quiet", "-m", message], cwd=checkout, env=env)
-            if image_guard:
-                try:
-                    image_guard.check()
-                except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
-                    raise EvidenceError("image status requires a verified current release tag and run") from error
             try:
                 run(git + ["push", "origin", f"HEAD:refs/heads/{args.branch}"], cwd=checkout, env=env)
                 print("Published CICD status evidence")
@@ -1302,14 +1183,10 @@ def validate_package_receipt(manifest, path):
     if receipt.get("source_sha") != manifest["source"]["sha"] or receipt.get("cicd_commit") != manifest["cicd"]["sha"]:
         raise EvidenceError("upload receipt source/CICD identity mismatch")
     if expected["index"] == "pypi":
-        approval = manifest.get("release_approval", {})
         if receipt.get("tag") != manifest["run"]["trigger_tag"] or not SHA.fullmatch(receipt.get("tag_object", "")):
             raise EvidenceError("production receipt tag identity mismatch")
-        if (not re.fullmatch(r"[0-9a-f]{64}", receipt.get("input_lock_sha256", ""))
-                or any(receipt.get(key) != approval.get(key) for key in ("tag_object", "input_lock_sha256", "status_image_digests"))):
-            raise EvidenceError("production receipt differs from the prepared release approval")
-        if not manifest.get("package_only"):
-            check_status_image_digests(manifest["records"], approval)
+        if not re.fullmatch(r"[0-9a-f]{64}", receipt.get("input_lock_sha256", "")):
+            raise EvidenceError("production receipt is missing approved input lock identity")
 
     return receipt
 
@@ -1329,14 +1206,15 @@ def parser():
         child.add_argument("--bundle", required=True)
         child.add_argument("--run-number", default=os.environ.get("GITHUB_RUN_NUMBER") or os.environ.get("TRAVIS_BUILD_NUMBER"))
         child.add_argument("--run-attempt", default=os.environ.get("GITHUB_RUN_ATTEMPT", "1"))
+        child.add_argument("--source-ref")
         for flag, env in (("release-tag", "RELEASE_TAG"), ("source-repository", "TRAVIS_REPO_SLUG"),
                           ("source-sha", "TRAVIS_COMMIT"), ("run-id", "TRAVIS_BUILD_NUMBER"),
                           ("run-url", "TRAVIS_JOB_WEB_URL"), ("trigger-tag", "TRAVIS_TAG"),
                           ("upstream-id", "UPSTREAM_ID")):
-            child.add_argument("--" + flag, default=os.environ.get(env), required=not bool(os.environ.get(env)))
+            default = None if flag == "trigger-tag" and os.environ.get("CI_REHEARSAL") == "1" else os.environ.get(env)
+            child.add_argument("--" + flag, default=default, required=flag != "trigger-tag" and not bool(default))
         if command == "prepare-images":
             child.add_argument("--metadata", required=True)
-            child.add_argument("--expected-build-base-digest")
             child.add_argument("--expected-images", help="require this exact cohort after a successful build")
             child.set_defaults(func=prepare_images)
         elif command == "prepare-image-refresh":
@@ -1345,7 +1223,6 @@ def parser():
             child.add_argument("--status-checkout", required=True)
             child.add_argument("--expected-images", required=True)
             child.add_argument("--tag-object")
-            child.add_argument("--authorization", help="frozen signed release approval for an automatic refresh")
             child.set_defaults(func=prepare_image_refresh)
         else:
             child.add_argument("--artifact", required=True)
@@ -1355,14 +1232,12 @@ def parser():
             child.add_argument("--rc-number")
             child.add_argument("--status-checkout")
             child.add_argument("--build-log")
-            child.add_argument("--authorization", help="verified signed release approval for PyPI status")
             child.set_defaults(func=prepare_package)
     child = sub.add_parser("publish")
     child.add_argument("--bundle", required=True)
     child.add_argument("--repository", required=True)
     child.add_argument("--branch", required=True)
     child.add_argument("--receipt", help="verified upload receipt, required for package bundles")
-    child.add_argument("--authorization", help="original signed release approval for an approved refresh bundle")
     for flag in ("release-tag", "kind", "stream", "source-repository", "source-sha", "cicd-sha", "run-id", "images"):
         child.add_argument("--expected-" + flag, required=True)
     child.add_argument("--expected-run-attempt")

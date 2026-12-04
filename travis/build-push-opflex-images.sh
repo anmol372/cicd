@@ -6,6 +6,11 @@ else
 fi
 SCRIPTS_DIR=$(dirname ${BASH_SOURCE[0]})
 source "$SCRIPTS_DIR/globals.sh" || exit 1
+export -n CI_QUAY_USERNAME CI_QUAY_TOKEN
+BUILD_LABEL=()
+if [[ "${CI_REHEARSAL:-}" == 1 ]]; then
+  BUILD_LABEL+=(--label=quay.expires-after=6h)
+fi
 
 # Only the publisher needs the read-only token for its run ownership check.
 image_guard_token=""
@@ -27,16 +32,20 @@ if [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
   : "${TRAVIS_BUILD_NUMBER:?TRAVIS_BUILD_NUMBER is required for a GitHub Actions build}"
   : "${CI_ARTIFACT_DIR:?CI_ARTIFACT_DIR is required for a GitHub Actions build}"
 
-  : "${GHA_TRIGGER_TAG:?GHA_TRIGGER_TAG is required for a GitHub Actions build}"
-  [[ "${GITHUB_REPOSITORY:-}" == noironetworks/opflex &&
-     "${GITHUB_REF:-}" == "refs/tags/${GHA_TRIGGER_TAG}" ]] || {
-    echo "GitHub Actions build requires a tag in noironetworks/opflex" >&2; exit 1;
-  }
-  # MMR numeric releases build the base before runtime in the same run.
-  case "${GHA_OPFLEX_BUILD_PHASE}:${GHA_TRIGGER_TAG}" in
-    "base:${RELEASE_TAG}"|"base:${RELEASE_TAG}-opflex-build-base"|"runtime:${RELEASE_TAG}") ;;
-    *) echo "Tag does not select the requested OpFlex build phase" >&2; exit 1 ;;
-  esac
+  if [[ "${CI_REHEARSAL:-}" == 1 ]]; then
+    [[ "${GITHUB_REPOSITORY}" == anmol372/opflex ]] || exit 1
+  else
+    : "${GHA_TRIGGER_TAG:?GHA_TRIGGER_TAG is required for a GitHub Actions build}"
+    [[ "${GITHUB_REPOSITORY:-}" == noironetworks/opflex &&
+       "${GITHUB_REF:-}" == "refs/tags/${GHA_TRIGGER_TAG}" ]] || {
+      echo "GitHub Actions build requires a tag in noironetworks/opflex" >&2; exit 1;
+    }
+    # MMR numeric releases build the base before runtime in the same run.
+    case "${GHA_OPFLEX_BUILD_PHASE}:${GHA_TRIGGER_TAG}" in
+      "base:${RELEASE_TAG}"|"base:${RELEASE_TAG}-opflex-build-base"|"runtime:${RELEASE_TAG}") ;;
+      *) echo "Tag does not select the requested OpFlex build phase" >&2; exit 1 ;;
+    esac
+  fi
   [[ "${TRAVIS_TAG:-}" == "${RELEASE_TAG}" ]] || {
     echo "GitHub Actions must use release tag ${RELEASE_TAG} for image naming" >&2
     exit 1
@@ -107,7 +116,7 @@ if [[ "${GITHUB_ACTIONS:-false}" == "true" && "${CI_EVIDENCE_MODE:-}" == "prepar
   done
 fi
 
-docker/travis/build-opflex-travis.sh "${IMAGE_BUILD_REGISTRY}" "${IMAGE_BUILD_TAG}"
+docker/travis/build-opflex-travis.sh "${IMAGE_BUILD_REGISTRY}" "${IMAGE_BUILD_TAG}" "${BUILD_LABEL[*]}"
 docker images
 
 #Fetching Base Image - Common base image for every container so fetching once
@@ -119,6 +128,7 @@ docker images
 if [[ "${BUILD_BASE}" == true ]]; then
   ALL_IMAGES=("opflex-build-base")
   for IMAGE in "${ALL_IMAGES[@]}"; do
+    CI_QUAY_USERNAME="${CI_QUAY_USERNAME:-}" CI_QUAY_TOKEN="${CI_QUAY_TOKEN:-}" \
     GITHUB_TOKEN="${image_guard_token}" "$SCRIPTS_DIR/push-images.sh" "${IMAGE_BUILD_REGISTRY}" "${IMAGE}" "${IMAGE_BUILD_TAG}" "${OTHER_IMAGE_TAGS}" "${BASE_IMAGE}"
   done
 else
@@ -126,6 +136,7 @@ else
   # change after that check without changing the runtime's actual build input.
   ALL_IMAGES=("opflex-build" "opflex")
   for IMAGE in "${ALL_IMAGES[@]}"; do
+    CI_QUAY_USERNAME="${CI_QUAY_USERNAME:-}" CI_QUAY_TOKEN="${CI_QUAY_TOKEN:-}" \
     GITHUB_TOKEN="${image_guard_token}" "$SCRIPTS_DIR/push-images.sh" "${IMAGE_BUILD_REGISTRY}" "${IMAGE}" "${IMAGE_BUILD_TAG}" "${OTHER_IMAGE_TAGS}" "${BASE_IMAGE}"
   done
 

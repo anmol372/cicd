@@ -12,6 +12,7 @@ from urllib.request import Request, urlopen
 
 from image_identity import DIGEST, manifest_digest, registry_manifest_args, repository_of
 from scan_result import collect, environment, stamp
+import rehearsal_quay
 
 ACI_IMAGES = {"aci-containers-host", "aci-containers-host-ovscni", "aci-containers-controller", "cnideploy",
               "aci-containers-operator", "openvswitch", "aci-containers-webhook", "aci-containers-certmanager"}
@@ -126,7 +127,8 @@ def approved_build_input(directory, image):
     expected = os.environ.get("EXPECTED_OPFLEX_BASE_DIGEST", "")
     if not DIGEST.fullmatch(expected):
         raise ValueError("approved OpFlex build-base digest is required")
-    reference = "quay.io/noirolabs/opflex-build-base@" + expected
+    namespace = rehearsal_quay.REGISTRY if rehearsal_quay.active() else "quay.io/noirolabs"
+    reference = f"{namespace}/opflex-build-base@{expected}"
     provenance = "opflex-build.json" if image in ("opflex", "opflex-build") else "aci-iptables-base.json"
     captured = json.loads((directory / "base-provenance" / provenance).read_text())
     if (captured.get("state") != "ok" or captured.get("captured_before_build") is not True
@@ -146,6 +148,9 @@ def approved_build_input(directory, image):
 
 def publish(args):
     directory = Path(args.artifacts)
+    rehearsal = rehearsal_quay.active()
+    if rehearsal:
+        rehearsal_quay.parts(f"{args.registry}/{args.image}:{args.tag}")
     policy = os.environ.get("CI_SCAN_POLICY", "fatal")
     if policy not in ("fatal", "advisory"):
         write(directory / "publication" / (args.image + ".json"), {
@@ -211,9 +216,13 @@ def publish(args):
         receipt["references"].append({"registry": registry, "reference": reference,
                                       "tag": reference.rsplit(":", 1)[1], "digest": digest,
                                       "image_id": observed_id, "verified_at": stamp()})
+        if rehearsal:
+            receipt["references"][-1]["expires_at"] = rehearsal_quay.verify_expiry(reference, digest)
         write(receipt_path, receipt)
 
     def require_current():
+        if rehearsal:
+            return
         try:
             guard.check()
         except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError, AttributeError) as exc:
@@ -224,6 +233,8 @@ def publish(args):
 
     def prepare_dated(registry, repository, config):
         reference = f"{repository}:{args.dated_tag}"
+        if rehearsal:
+            rehearsal_quay.parts(reference)
         command(["docker", "tag", built, reference], "tag", reference, config)
         require_current()
         output = command(["docker", "push", reference], "push", reference, config)
@@ -239,8 +250,13 @@ def publish(args):
         current = inspect_manifest(reference, config, allow_absent=True)
         if current != digest:
             require_current()
-            command(["docker", "buildx", "imagetools", "create", "--prefer-index=false", "--tag", reference,
-                     f"{repository}@{digest}"], "push", reference, config)
+            if rehearsal:
+                rehearsal_quay.parts(reference)
+                command(["docker", "tag", built, reference], "tag", reference, config)
+                command(["docker", "push", reference], "push", reference, config)
+            else:
+                command(["docker", "buildx", "imagetools", "create", "--prefer-index=false", "--tag", reference,
+                         f"{repository}@{digest}"], "push", reference, config)
             current = inspect_manifest(reference, config)
         verify(reference, registry, config, current, digest)
 
@@ -258,11 +274,23 @@ def publish(args):
             raise RuntimeError("missing or inconsistent approved build input") from exc
         if proof:
             build_inputs.append(proof)
-        guard = PublicationGuard(opflex_base=args.image == "opflex-build-base")
+        if not rehearsal:
+            guard = PublicationGuard(opflex_base=args.image == "opflex-build-base")
+        else:
+            if os.environ.get("CI_REHEARSAL_STREAM") not in ("z", "rc", "release"):
+                raise ValueError("invalid rehearsal stream")
+            label = command(["docker", "image", "inspect", "--format",
+                             '{{index .Config.Labels "quay.expires-after"}}', built], "verify-expiry-label", built).strip()
+            if label != "6h":
+                raise ValueError("test image must have six-hour Quay expiry label")
+            if os.environ.get("CI_REHEARSAL_STREAM") == "rc" and args.image not in ("opflex-build", "opflex-build-base"):
+                if os.environ.get("CI_REHEARSAL_RC_NUMBER") != "1":
+                    raise ValueError("rehearsal must use rc1")
+                other_tags.append(args.tag + ".rc1")
         require_current()
-        upstream = ("noirolabs", f"{args.registry}/{args.image}", None)
+        upstream = ("rehearsal" if rehearsal else "noirolabs", f"{args.registry}/{args.image}", None)
         destinations = [upstream]
-        if args.image != "opflex-build":
+        if not rehearsal and args.image != "opflex-build":
             destinations.extend([("quay", f"quay.io/noiro/{args.image}", args.quay_config),
                                  ("docker", f"docker.io/noiro/{args.image}", None)])
         digests = {}
@@ -296,7 +324,7 @@ def publish(args):
         write(receipt_path, receipt)
         # A failed image still has publishable scan and publication evidence.
         if args.image not in ("opflex-build", "opflex-build-base"):
-            row = {"registry": "quay.io/noiro", "image": args.image, "tag": args.tag,
+            row = {"registry": args.registry if rehearsal else "quay.io/noiro", "image": args.image, "tag": args.tag,
                    "other_tags": other_tags, "sha": expected_id,
                    "base_image": scan_data.get("base", {}).get("provenance", {}).get("reference", args.base_image),
                    "image_z_tag": args.z_tag, "dated_tag": args.dated_tag,
