@@ -1080,7 +1080,7 @@ def publish(args):
             context and context["repository"] == manifest["source"]["repository"] == "anmol372/acc-provision"
             and manifest["release_tag"] == "0.0.20261203.31" and manifest["kind"] in ("package", "image-refresh")
         )
-        expected_branch = "main" if fresh_acc_rehearsal else "anmrasto/gha-rehearsal-" + manifest["release_tag"]
+        expected_branch = "anmrasto/gha-mmr-full-20261203" if fresh_acc_rehearsal else "anmrasto/gha-rehearsal-" + manifest["release_tag"]
         if repository != "https://github.com/noironetworks/test-cicd-status.git" or args.branch != expected_branch:
             raise EvidenceError("rehearsal publication must use the fixed test status target")
     if repository.startswith("https://"):
