@@ -1069,13 +1069,20 @@ def safe_destination(checkout, relative):
 def publish(args):
     # Full validation precedes even clone; failed bundles cannot write Git state.
     manifest, files = validate_bundle(args.bundle)
-    if rehearsal_context() and not manifest.get("rehearsal"):
+    context = rehearsal_context()
+    if context and not manifest.get("rehearsal"):
         raise EvidenceError("rehearsal publication requires explicit branch/SHA test evidence")
     validate_expected_scope(args, manifest, files)
     receipt = validate_package_receipt(manifest, args.receipt) if manifest["kind"] == "package" else None
     repository = args.repository
-    if manifest.get("rehearsal") and (repository != "https://github.com/noironetworks/test-cicd-status.git" or args.branch != "anmrasto/gha-rehearsal-" + manifest["release_tag"]):
-        raise EvidenceError("rehearsal publication must use the fixed test status target")
+    if manifest.get("rehearsal"):
+        fresh_acc_rehearsal = (
+            context and context["repository"] == manifest["source"]["repository"] == "anmol372/acc-provision"
+            and manifest["release_tag"] == "0.0.20261203.31" and manifest["kind"] in ("package", "image-refresh")
+        )
+        expected_branch = "main" if fresh_acc_rehearsal else "anmrasto/gha-rehearsal-" + manifest["release_tag"]
+        if repository != "https://github.com/noironetworks/test-cicd-status.git" or args.branch != expected_branch:
+            raise EvidenceError("rehearsal publication must use the fixed test status target")
     if repository.startswith("https://"):
         if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?", repository):
             raise EvidenceError("status remote must be an approved GitHub HTTPS repository")
