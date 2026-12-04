@@ -34,7 +34,11 @@ class PolicyError(RuntimeError):
 
 
 class PackageIndexError(PolicyError):
-    """An eligible publication failed at the package index."""
+    """The index confirms a published version with different immutable bytes."""
+
+
+class PackageIndexUnavailable(PolicyError):
+    """The index did not yield a verified answer within the retry window."""
 
 
 SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -389,18 +393,20 @@ def check_requirements(policy, lock, source_sha):
     if branch not in policy.get("source_branches", []):
         raise PolicyError("source branch is not authorized by release policy")
     sources = {**lock.get("sources", {}), policy["repository"]: source_sha}
-    if "cli_source_sha" in lock:
-        if not SHA.fullmatch(str(lock["cli_source_sha"])):
-            raise PolicyError("independent CLI source must be a complete commit SHA")
-        sources["noironetworks/aci-containers"] = lock["cli_source_sha"]
+    cli_source = lock.get("cli_source_sha")
+    if "cli_source_sha" in lock and not SHA.fullmatch(str(cli_source)):
+        raise PolicyError("independent CLI source must be a complete commit SHA")
     result = []
     for item in required:
         repository = item.get("repository", policy["repository"])
         selected = sources.get(repository, "")
         if not SHA.fullmatch(str(selected)):
             raise PolicyError("required cohort source is missing from the signed lock")
-        result.append({"repository": repository, "workflow": item["workflow"],
-                       "branch": branch, "jobs": item["jobs"], "source_sha": selected})
+        requirement = {"repository": repository, "workflow": item["workflow"],
+                       "branch": branch, "jobs": item["jobs"], "source_sha": selected}
+        result.append(requirement)
+        if repository == "noironetworks/aci-containers" and cli_source and cli_source != selected:
+            result.append({**requirement, "source_sha": cli_source})
     return result
 
 
@@ -522,6 +528,12 @@ def authorize_source(repo, tag, policy_path, public_key, lock_path, checks_path)
     return identity, lock
 
 
+def status_image_digests(lock):
+    registries = {"quay": "quay.io/noiro", "docker": "docker.io/noiro"}
+    return {name: {key: entry["registries"][registry]["digest"] for key, registry in registries.items()}
+            for name, entry in lock["images"].items()}
+
+
 def authorize(repo, tag, policy_path, public_key, lock_path, checks_path, observations_path, manifest_path):
     identity, lock = authorize_source(repo, tag, policy_path, public_key, lock_path, checks_path)
     manifest = validate_manifest(load_json(manifest_path))
@@ -538,6 +550,7 @@ def authorize(repo, tag, policy_path, public_key, lock_path, checks_path, observ
     return {"schema_version": 1, **identity, "package": manifest_identity(manifest),
             "public_key_sha256": file_hash(public_key), "policy_sha256": file_hash(policy_path),
             "input_lock_sha256": file_hash(lock_path), "cicd_commit": lock["cicd_commit"],
+            "status_image_digests": status_image_digests(lock),
             "checks_sha256": file_hash(checks_path), "authorized_at": int(time.time())}
 
 
@@ -571,7 +584,7 @@ def existing_package(manifest):
     try:
         result = http_json(url, allow_missing=True)
     except PolicyError as error:
-        raise PackageIndexError(str(error)) from error
+        raise PackageIndexUnavailable(str(error)) from error
     if result is None:
         return False
     info = result.get("info", {})
@@ -586,11 +599,27 @@ def existing_package(manifest):
     return True
 
 
+def verify_package_index(manifest, *, uploaded=False):
+    last_error = None
+    for delay in (0, 2, 4, 8, 16, 30, 30):
+        if delay:
+            time.sleep(delay)
+        try:
+            present = existing_package(manifest)
+        except PackageIndexUnavailable as error:
+            last_error = error
+        else:
+            if present or not uploaded:
+                return present
+    raise PackageIndexUnavailable("package index did not confirm the retained artifact") from last_error
+
+
 def upload(manifest_path, receipt_path, authorization_path=None, repo=None, artifact=None, policy_path=None, public_key=None):
     manifest = validate_manifest(load_json(manifest_path), artifact)
     if manifest["cicd_commit"] != git(Path(__file__).resolve().parent, "rev-parse", "HEAD"):
         raise PolicyError("upload helper does not match the prepared CICD revision")
     authorization = None
+    image_digests = None
     if authorization_path and manifest["index"] != "pypi":
         raise PolicyError("production upload context cannot select another package index")
     if manifest["index"] == "pypi":
@@ -620,7 +649,10 @@ def upload(manifest_path, receipt_path, authorization_path=None, repo=None, arti
         validate_checks(collect_cohort_checks(policy, lock, authorization["source_sha"]),
                         authorization["source_sha"], requirements)
         validate_input_lock(lock, authorization["tag"], inspect_inputs(lock))
-    present = existing_package(manifest)
+        image_digests = status_image_digests(lock)
+        if image_digests != authorization.get("status_image_digests"):
+            raise PolicyError("prepared status digests differ from the signed input lock")
+    present = verify_package_index(manifest)
     if not present:
         username = os.environ.get("TWINE_USERNAME")
         password = os.environ.get("TWINE_PASSWORD")
@@ -646,12 +678,12 @@ def upload(manifest_path, receipt_path, authorization_path=None, repo=None, arti
                         env=env, timeout=180)
             except PolicyError as error:
                 upload_error = error
-            for attempt in range(5):
-                if existing_package(manifest):
-                    break
-                if attempt == 4:
-                    raise PackageIndexError("uploaded artifact could not be verified") from upload_error
-                time.sleep(2 ** (attempt + 1))
+            try:
+                verify_package_index(manifest, uploaded=True)
+            except PackageIndexUnavailable as error:
+                if upload_error:
+                    raise error from upload_error
+                raise
     if authorization:
         recheck(repo, authorization, manifest)
     receipt = {"schema_version": 1, "package": manifest, "verified": True,
@@ -660,6 +692,7 @@ def upload(manifest_path, receipt_path, authorization_path=None, repo=None, arti
                "source_sha": manifest["source_sha"], "cicd_commit": manifest["cicd_commit"]}
     if authorization:
         receipt.update({key: authorization[key] for key in ("tag", "tag_object", "source_sha", "cicd_commit", "input_lock_sha256")})
+        receipt["status_image_digests"] = image_digests
     write_json(receipt_path, receipt)
     return receipt
 
@@ -719,6 +752,9 @@ def main(argv=None):
     except PackageIndexError as error:
         print("package index: " + str(error), file=sys.stderr)
         return 3
+    except PackageIndexUnavailable as error:
+        print("package index: " + str(error), file=sys.stderr)
+        return 4
     except (PolicyError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
         print("release policy: " + str(error), file=sys.stderr)
         return 1
